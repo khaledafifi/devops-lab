@@ -15,13 +15,13 @@ Learning DevOps, GitHub and CI/CD step by step by building a very simple full-st
 ## Branching & deployment flow
 
 ```
-feature/* ──PR──► dev ──(auto deploy)──► Azure RG: rg-devops-lab-dev
-                  │
-                  └──PR (reviewed)──► main ──(auto deploy)──► Azure RG: rg-devops-lab-prod
+push/merge ──► dev ──(auto deploy)──► Azure RG: rg-dev
+                │
+                └──PR (CI + dev smoke test green)──► main ──(approve)──► Azure RG: rg-prod
 ```
 
-- `main` = production. Protected; only updated through a pull request from `dev`.
-- `dev` = integration branch. Every push auto-deploys to the **dev** resource group.
+- `main` = production. Protected by ruleset; only updated through a pull request from `dev`. Deploy to prod waits for your approval.
+- `dev` = integration branch. Every push auto-deploys to `rg-dev` (pipeline also applies the Bicep templates).
 
 ## Repository layout
 

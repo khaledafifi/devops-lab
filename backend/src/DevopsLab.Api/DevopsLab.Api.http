@@ -1,0 +1,32 @@
+@DevopsLab.Api_HostAddress = http://localhost:5180
+
+GET {{DevopsLab.Api_HostAddress}}/health
+Accept: application/json
+
+###
+
+GET {{DevopsLab.Api_HostAddress}}/api/tasks
+Accept: application/json
+
+###
+
+POST {{DevopsLab.Api_HostAddress}}/api/tasks
+Content-Type: application/json
+
+{
+  "title": "Learn GitHub Actions"
+}
+
+###
+
+PUT {{DevopsLab.Api_HostAddress}}/api/tasks/1
+Content-Type: application/json
+
+{
+  "title": "Learn GitHub Actions",
+  "isDone": true
+}
+
+###
+
+DELETE {{DevopsLab.Api_HostAddress}}/api/tasks/1
