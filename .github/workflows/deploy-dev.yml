@@ -1,0 +1,172 @@
+name: Deploy dev
+
+# Every push to dev builds, tests, and deploys to the dev Azure resource group (rg-dev).
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never cancel a deployment halfway; queue the next one instead.
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: rg-dev
+  API_APP_NAME: devopslab-dev-api-3500
+  WEB_APP_NAME: devopslab-dev-web-3500
+  API_URL: https://devopslab-dev-api-3500.azurewebsites.net
+  WEB_URL: https://devopslab-dev-web-3500.azurewebsites.net
+
+jobs:
+  build-api:
+    name: Build API
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore
+        run: dotnet restore backend/DevopsLab.slnx
+
+      - name: Build (Release)
+        run: dotnet build backend/DevopsLab.slnx --configuration Release --no-restore
+
+      - name: Publish API
+        run: dotnet publish backend/src/DevopsLab.Api/DevopsLab.Api.csproj --configuration Release --no-build --output "$RUNNER_TEMP/api"
+
+      - name: Upload API artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-package
+          path: ${{ runner.temp }}/api
+          if-no-files-found: error
+
+  build-web:
+    name: Build Angular web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test -- --watch=false
+
+      - name: Build Angular (dev configuration -> dev API URL)
+        run: npm run build:dev
+
+      - name: Stage deployment package (built app + Express server)
+        run: |
+          mkdir -p "$RUNNER_TEMP/web/dist/devops-lab-web"
+          cp -r dist/devops-lab-web/browser "$RUNNER_TEMP/web/dist/devops-lab-web/browser"
+          cp deploy/server.js deploy/package.json "$RUNNER_TEMP/web/"
+          cd "$RUNNER_TEMP/web"
+          npm install --omit=dev --no-audit --no-fund
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-package
+          path: ${{ runner.temp }}/web
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to Azure (dev)
+    needs: [build-api, build-web]
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: https://devopslab-dev-web-3500.azurewebsites.net
+    permissions:
+      id-token: write # required for OIDC login to Azure (no stored Azure passwords)
+      contents: read
+    steps:
+      - name: Checkout code (for the Bicep templates)
+        uses: actions/checkout@v5
+
+      - name: Download API artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: api-package
+          path: ${{ runner.temp }}/api
+
+      - name: Download web artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-package
+          path: ${{ runner.temp }}/web
+
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Apply Bicep infrastructure
+        env:
+          SQL_ADMIN_PASSWORD: ${{ secrets.SQL_ADMIN_PASSWORD }}
+        run: |
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "infra-$(date +%Y%m%d%H%M%S)" \
+            --parameters infra/dev.bicepparam \
+            --output none
+
+      - name: Deploy API
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.API_APP_NAME }}
+          package: ${{ runner.temp }}/api
+
+      - name: Deploy Angular web
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.WEB_APP_NAME }}
+          package: ${{ runner.temp }}/web
+
+      - name: Smoke test API (/health)
+        run: |
+          for i in $(seq 1 36); do
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" "$API_URL/health" || true)
+            if [ "$code" = "200" ]; then
+              echo "API is healthy:"; cat /tmp/health.json; echo
+              exit 0
+            fi
+            echo "API not ready yet (HTTP $code) - attempt $i/36"
+            sleep 10
+          done
+          echo "API health check failed after 6 minutes"; exit 1
+
+      - name: Smoke test web (/healthz)
+        run: |
+          for i in $(seq 1 24); do
+            code=$(curl -s -o /tmp/index.html -w "%{http_code}" "$WEB_URL/" || true)
+            if [ "$code" = "200" ]; then
+              echo "Web app responded with HTTP 200"; exit 0
+            fi
+            echo "Web app not ready yet (HTTP $code) - attempt $i/24"
+            sleep 10
+          done
+          echo "Web smoke test failed after 4 minutes"; exit 1
